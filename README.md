@@ -100,6 +100,8 @@ kubectl-ai --model gemini-2.5-pro-exp-03-25
 kubectl-ai --quiet --model gemini-2.5-flash-preview-04-17 "check logs for nginx app in hello namespace"
 ```
 
+If Gemini returns `429 RESOURCE_EXHAUSTED`, the current project or model has exceeded its quota. Free-tier availability and limits vary by model and project, so a particular model cannot be assumed to be free or unlimited. Check the [Gemini API rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) for the current limits and retry after the indicated quota reset, use a billing-enabled project, or select another supported provider. Other providers have their own usage limits and billing terms.
+
 <details>
 <summary>Use other AI models</summary>
 
