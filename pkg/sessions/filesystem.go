@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +28,25 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// ErrInvalidSessionID is returned when a session ID fails validation.
+var ErrInvalidSessionID = errors.New("invalid session ID")
+
+// ValidateSessionID checks that id is non-empty and contains only ASCII
+// letters (a-z, A-Z), digits (0-9), hyphens (-), and underscores (_).
+func ValidateSessionID(id string) error {
+	if id == "" {
+		return fmt.Errorf("%w: must not be empty", ErrInvalidSessionID)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return fmt.Errorf("%w %q: must contain only ASCII letters, digits, hyphens, and underscores", ErrInvalidSessionID, id)
+	}
+	return nil
+}
+
 type filesystemStore struct {
 	basePath string
 }
@@ -35,8 +55,18 @@ func newFilesystemStore(basePath string) Store {
 	return &filesystemStore{basePath: basePath}
 }
 
+func (f *filesystemStore) sessionPath(id string) (string, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return "", err
+	}
+	return filepath.Join(f.basePath, id), nil
+}
+
 func (f *filesystemStore) GetSession(id string) (*api.Session, error) {
-	sessionPath := filepath.Join(f.basePath, id)
+	sessionPath, err := f.sessionPath(id)
+	if err != nil {
+		return nil, err
+	}
 	metadataPath := filepath.Join(sessionPath, "metadata.yaml")
 
 	metadataBytes, err := os.ReadFile(metadataPath)
@@ -65,8 +95,14 @@ func (f *filesystemStore) GetSession(id string) (*api.Session, error) {
 }
 
 func (f *filesystemStore) CreateSession(session *api.Session) error {
-	sessionPath := filepath.Join(f.basePath, session.ID)
-	if err := os.MkdirAll(sessionPath, 0o755); err != nil {
+	if session == nil {
+		return errors.New("session cannot be nil")
+	}
+	sessionPath, err := f.sessionPath(session.ID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(sessionPath, sessionDirPerm); err != nil {
 		return err
 	}
 
@@ -85,11 +121,17 @@ func (f *filesystemStore) CreateSession(session *api.Session) error {
 		return err
 	}
 
-	return os.WriteFile(filepath.Join(sessionPath, "metadata.yaml"), data, 0o644)
+	return os.WriteFile(filepath.Join(sessionPath, "metadata.yaml"), data, sessionFilePerm)
 }
 
 func (f *filesystemStore) UpdateSession(session *api.Session) error {
-	sessionPath := filepath.Join(f.basePath, session.ID)
+	if session == nil {
+		return errors.New("session cannot be nil")
+	}
+	sessionPath, err := f.sessionPath(session.ID)
+	if err != nil {
+		return err
+	}
 	metadataPath := filepath.Join(sessionPath, "metadata.yaml")
 
 	metadataBytes, err := os.ReadFile(metadataPath)
@@ -114,7 +156,7 @@ func (f *filesystemStore) UpdateSession(session *api.Session) error {
 		return err
 	}
 
-	return os.WriteFile(metadataPath, data, 0o644)
+	return os.WriteFile(metadataPath, data, sessionFilePerm)
 }
 
 func (f *filesystemStore) ListSessions() ([]*api.Session, error) {
@@ -147,7 +189,10 @@ func (f *filesystemStore) ListSessions() ([]*api.Session, error) {
 }
 
 func (f *filesystemStore) DeleteSession(id string) error {
-	sessionPath := filepath.Join(f.basePath, id)
+	sessionPath, err := f.sessionPath(id)
+	if err != nil {
+		return err
+	}
 	return os.RemoveAll(sessionPath)
 }
 
@@ -173,7 +218,7 @@ func (s *FileChatMessageStore) AddChatMessage(record *api.Message) error {
 	defer s.mu.Unlock()
 
 	// Ensure directory exists
-	if err := os.MkdirAll(s.Path, 0o755); err != nil {
+	if err := os.MkdirAll(s.Path, sessionDirPerm); err != nil {
 		return err
 	}
 
@@ -205,7 +250,7 @@ func (s *FileChatMessageStore) AddChatMessage(record *api.Message) error {
 		return err
 	}
 
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, sessionFilePerm)
 	if err != nil {
 		return err
 	}
@@ -314,11 +359,11 @@ func (s *FileChatMessageStore) readMessages() ([]*api.Message, error) {
 }
 
 func (s *FileChatMessageStore) writeMessages(messages []*api.Message) error {
-	if err := os.MkdirAll(s.Path, 0o755); err != nil {
+	if err := os.MkdirAll(s.Path, sessionDirPerm); err != nil {
 		return err
 	}
 
-	f, err := os.OpenFile(s.HistoryPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(s.HistoryPath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, sessionFilePerm)
 	if err != nil {
 		return err
 	}

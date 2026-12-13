@@ -28,10 +28,111 @@ kubectl-ai --mcp-server --external-tools
 Run the server with the streamable HTTP transport to serve compatible MCP clients (including kubectl-ai MCP client mode) over HTTP:
 
 ```bash
-kubectl-ai --mcp-server --mcp-server-mode streamable-http --http-port 9080
+kubectl-ai --mcp-server --mcp-server-mode streamable-http --mcp-listen-address localhost:9080
 ```
 
-This listens on `http://localhost:9080/mcp` by default.
+This listens on `http://localhost:9080/mcp` by default (loopback only). To expose the endpoint on another interface (for example `0.0.0.0:9080` or `[::1]:9080`), pass `--mcp-listen-address` explicitly.
+
+> **Warning:** Without authentication, anyone who can reach this port can execute
+> arbitrary `kubectl` and `bash` commands through the MCP protocol. When exposing
+> the `streamable-http` endpoint beyond localhost, enable authentication (see
+> below).
+
+### Securing the HTTP Endpoint with OAuth 2.1 (AuthGate)
+
+In `streamable-http` mode the MCP server can act as an OAuth 2.1 **Resource
+Server**, requiring callers to present a valid `Authorization: Bearer <JWT>`
+access token. Tokens are verified locally against the Authorization Server's
+JWKS (signature + `iss` + `aud` + `exp`, and `type == access`). This integrates
+with [go-authgate/authgate](https://github.com/go-authgate/authgate) as the
+Authorization Server, but works with any OAuth 2.1 / OIDC server that publishes
+a JWKS.
+
+Authentication is **opt-in**: if `--mcp-auth-issuer` is not set, the endpoint
+behaves exactly as before (no authentication, no metadata endpoint).
+
+```bash
+kubectl-ai --mcp-server --mcp-server-mode streamable-http --mcp-listen-address 0.0.0.0:9080 \
+  --mcp-auth-issuer https://authgate.corp \
+  --mcp-auth-audience https://kubectl-ai.corp/mcp
+```
+
+What this enables:
+
+- `POST /mcp` requires a valid Bearer access token. Missing or invalid tokens
+  receive `401 Unauthorized` with a `WWW-Authenticate` header pointing at the
+  Protected Resource Metadata document.
+- `GET /.well-known/oauth-protected-resource` serves the Protected Resource
+  Metadata (RFC 9728) — unauthenticated — so MCP clients can discover the
+  Authorization Server automatically:
+
+  ```json
+  {
+    "resource": "https://kubectl-ai.corp/mcp",
+    "authorization_servers": ["https://authgate.corp"],
+    "bearer_methods_supported": ["header"]
+  }
+  ```
+
+Authentication flags:
+
+| Flag                  | Description                                                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `--mcp-auth-issuer`   | Authorization Server base URL (= JWT `iss`). **Non-empty enables authentication.** Empty keeps the previous, unauthenticated behavior.    |
+| `--mcp-auth-audience` | This server's resource identifier (expected JWT `aud`, e.g. `https://kubectl-ai.corp/mcp`). **Required** when `--mcp-auth-issuer` is set. |
+| `--mcp-auth-jwks-url` | Optional override for the JWKS URL. Empty uses OIDC discovery from `<issuer>/.well-known/openid-configuration`.                           |
+
+#### Why the audience (`aud`) matters
+
+The `--mcp-auth-audience` value is this server's **resource identifier**. During
+verification kubectl-ai requires the JWT's `aud` claim to match it exactly (in
+addition to checking the signature, `iss`, and `exp`). This is what binds a token
+to *this specific* MCP server, and it is why the flag is mandatory once
+authentication is enabled — there is no safe default to guess.
+
+The signature and `iss` checks only prove the token is *genuine* (really issued
+by your Authorization Server). The `aud` check proves the token was *meant for
+you*. Without it, **any** valid token signed by the same Authorization Server
+would be accepted, which opens up:
+
+- **Cross-service token reuse / confused deputy:** one Authorization Server
+  typically issues tokens for many resource servers (other internal APIs,
+  dashboards, microservices). A user holding a legitimate token for, say, a
+  reporting API could replay it against the MCP server and gain the ability to
+  run `kubectl` and `bash`. With `aud` enforced, that token's audience does not
+  match this server's resource identifier, so it is rejected.
+- **Token theft by a downstream service:** if a token is not bound to an
+  audience, any service that receives it (or a compromised/man-in-the-middle
+  hop) can turn around and impersonate the user against the MCP server. Binding
+  the audience makes a token issued for someone else useless here.
+
+The audience also closes the discovery loop: the value is published verbatim as
+the `resource` field of the Protected Resource Metadata document (see below), so
+compliant MCP clients request a token scoped to exactly this resource (per RFC
+8707 Resource Indicators) and the server then enforces that same scope.
+
+> **Pick a stable, unique value.** Use a URI that uniquely identifies this MCP
+> server (commonly its public `/mcp` URL, e.g. `https://kubectl-ai.corp/mcp`).
+> It must be the same string the Authorization Server stamps into the `aud`
+> claim — a mismatch results in every request being rejected with `401`.
+
+Behavior notes:
+
+- **Fail-fast on configuration errors:** an invalid issuer URL or a missing
+  audience aborts startup with a clear error.
+- **Tolerant of a temporarily unreachable Authorization Server:** if the JWKS
+  cannot be fetched at startup, kubectl-ai logs a warning and keeps retrying in
+  the background instead of crashing.
+- **Fail-closed while keys are unavailable:** until signing keys are loaded,
+  `/mcp` returns `503 Service Unavailable` rather than letting any request
+  through.
+- **Reverse proxies:** the `resource_metadata` URL in the `WWW-Authenticate`
+  header is built from `X-Forwarded-Proto` (falling back to TLS detection) and
+  the request `Host`. Make sure your proxy forwards `X-Forwarded-Proto`.
+
+> **Tip:** [go-authgate/authgate](https://github.com/go-authgate/authgate) can
+> be used as the Authorization Server that issues and signs these access tokens.
+> See its documentation for installation and client setup.
 
 ## Configuration
 
@@ -128,13 +229,17 @@ Additional tools are available depending on the configured MCP servers:
 
 ## Command Line Options
 
-| Flag                | Default          | Description                                                            |
-| ------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `--mcp-server`      | `false`          | Run in MCP server mode                                                 |
-| `--external-tools`  | `false`          | Discover and expose external MCP tools (requires --mcp-server)         |
-| `--kubeconfig`      | `~/.kube/config` | Path to kubeconfig file                                                |
-| `--mcp-server-mode` | `stdio`          | Transport for the MCP server (`stdio` or `streamable-http`)    |
-| `--http-port`       | `9080`           | Port for the HTTP endpoint when using `streamable-http` modes |
+| Flag                  | Default          | Description                                                                                                           |
+| --------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `--mcp-server`        | `false`          | Run in MCP server mode                                                                                                |
+| `--external-tools`    | `false`          | Discover and expose external MCP tools (requires --mcp-server)                                                        |
+| `--kubeconfig`        | `~/.kube/config` | Path to kubeconfig file                                                                                               |
+| `--mcp-server-mode`    | `stdio`          | Transport for the MCP server (`stdio` or `streamable-http`)                                                           |
+| `--mcp-listen-address` | `localhost:9080` | Address to listen on for the HTTP endpoint when using `streamable-http` mode                                          |
+| `--http-port`          | `9080`           | Deprecated: use `--mcp-listen-address`. Port for the HTTP endpoint in `streamable-http` mode (listens on `localhost`) |
+| `--mcp-auth-issuer`   | `""`             | OAuth 2.1 authorization server base URL (JWT issuer). Non-empty enables Bearer auth on the `streamable-http` endpoint |
+| `--mcp-auth-audience` | `""`             | Expected JWT audience (this server's resource identifier). Required when `--mcp-auth-issuer` is set                   |
+| `--mcp-auth-jwks-url` | `""`             | Optional override for the JWKS URL; empty uses OIDC discovery from the issuer                                         |
 
 ## Architecture
 

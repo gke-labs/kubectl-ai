@@ -26,9 +26,9 @@ var (
 	readOnlyOps = map[string]bool{
 		"get": true, "describe": true, "explain": true, "top": true,
 		"logs": true, "api-resources": true, "api-versions": true,
-		"version": true, "config": true, "cluster-info": true,
-		"wait": true, "auth": true, "diff": true, "kustomize": true,
-		"help": true, "options": true, "proxy": true,
+		"version": true, "cluster-info": true,
+		"wait": true, "diff": true, "kustomize": true,
+		"help": true, "options": true,
 		"completion": true, "convert": true, "events": true,
 		"port-forward": true, "can-i": true, "whoami": true,
 	}
@@ -44,6 +44,17 @@ var (
 	}
 
 	readOnlySubOps = map[string]map[string]bool{
+		"auth": {
+			"can-i":  true,
+			"whoami": true,
+		},
+		"config": {
+			"current-context": true,
+			"get-clusters":    true,
+			"get-contexts":    true,
+			"get-users":       true,
+			"view":            true,
+		},
 		"rollout": {
 			"history": true,
 			"status":  true,
@@ -51,6 +62,21 @@ var (
 	}
 
 	writeSubOps = map[string]map[string]bool{
+		"auth": {
+			"reconcile": true,
+		},
+		"config": {
+			"delete-cluster":  true,
+			"delete-context":  true,
+			"delete-user":     true,
+			"rename-context":  true,
+			"set":             true,
+			"set-cluster":     true,
+			"set-context":     true,
+			"set-credentials": true,
+			"unset":           true,
+			"use-context":     true,
+		},
 		"rollout": {
 			"pause":   true,
 			"restart": true,
@@ -71,10 +97,15 @@ func kubectlModifiesResource(command string) string {
 
 	hasReadCommand := false
 	foundWrite := false
+	hasRedirect := false
 	numCmds := 0
 
 	// Single pass through all command calls
 	syntax.Walk(file, func(node syntax.Node) bool {
+		if _, ok := node.(*syntax.Redirect); ok {
+			hasRedirect = true
+			return false
+		}
 		if call, ok := node.(*syntax.CallExpr); ok {
 			result := analyzeCall(call)
 
@@ -95,6 +126,11 @@ func kubectlModifiesResource(command string) string {
 		}
 		return true
 	})
+
+	if hasRedirect {
+		klog.Infof("KubectlModifiesResource result: unknown for command: %q, shell redirection found", command)
+		return "unknown"
+	}
 
 	if numCmds > 1 {
 		// if it's a composite bash command, we should err on the side of caution and return unknown
@@ -196,11 +232,30 @@ func analyzeCall(call *syntax.CallExpr) string {
 	return "unknown"
 }
 
+func isDryRunValue(val string) bool {
+	return val == "client" || val == "server"
+}
+
 // parseKubectlArgs extracts verb, subverb, and dry-run flag from kubectl arguments
 func parseKubectlArgs(args []string) (verb, subVerb string, hasDryRun bool) {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "--dry-run") {
-			hasDryRun = true
+	dryRunCount := 0
+	dryRunValid := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--dry-run" {
+			dryRunCount++
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				dryRunValid = isDryRunValue(args[i])
+			} else {
+				dryRunValid = false
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--dry-run="); ok {
+			dryRunCount++
+			dryRunValid = isDryRunValue(val)
+			continue
 		}
 		if !strings.HasPrefix(arg, "-") {
 			if verb == "" {
@@ -210,5 +265,5 @@ func parseKubectlArgs(args []string) (verb, subVerb string, hasDryRun bool) {
 			}
 		}
 	}
-	return verb, subVerb, hasDryRun
+	return verb, subVerb, dryRunCount == 1 && dryRunValid
 }

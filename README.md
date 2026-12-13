@@ -259,7 +259,7 @@ Here's a complete configuration file with all available options and their defaul
 ```yaml
 # LLM provider configuration
 llmProvider: "gemini"               # Default LLM provider
-model: "gemini-2.5-pro-preview-06-05" # Default model
+model: "gemini-3.8-flash"           # Default model
 skipVerifySSL: false              # Skip SSL verification for LLM API calls
 
 # Tool and permission settings
@@ -447,12 +447,26 @@ This creates a powerful **tool aggregation hub** where kubectl-ai acts as both:
 To serve clients over HTTP using the streamable transport, run:
 
 ```bash
-kubectl-ai --mcp-server --mcp-server-mode streamable-http --http-port 9080
+kubectl-ai --mcp-server --mcp-server-mode streamable-http --mcp-listen-address localhost:9080
 ```
 
-This starts an MCP endpoint at `http://localhost:9080/mcp`.
+This starts an MCP endpoint at `http://localhost:9080/mcp` (loopback by default).
 
 The enhanced mode provides AI clients with access to both Kubernetes operations and general-purpose tools (filesystem, web search, databases, etc.) through a single MCP endpoint.
+
+### Authenticating the HTTP Endpoint (OAuth 2.1)
+
+The `streamable-http` endpoint is unauthenticated by default — anyone who can reach the port can run `kubectl` and `bash`. For non-localhost use, turn the server into an OAuth 2.1 Resource Server that requires a Bearer access token (verified locally against an authorization server's JWKS, e.g. [AuthGate](https://github.com/go-authgate/authgate)):
+
+```bash
+kubectl-ai --mcp-server --mcp-server-mode streamable-http --mcp-listen-address 0.0.0.0:9080 \
+  --mcp-auth-issuer https://authgate.corp \
+  --mcp-auth-audience https://kubectl-ai.corp/mcp
+```
+
+`--mcp-auth-audience` is this server's resource identifier; the JWT's `aud` claim must match it, which binds each token to *this* MCP server and prevents tokens issued for other services (same authorization server) from being replayed here. It is required once `--mcp-auth-issuer` is set — see [Why the audience (`aud`) matters](docs/mcp-server.md#why-the-audience-aud-matters).
+
+Authentication is opt-in: without `--mcp-auth-issuer` the endpoint behaves exactly as before. See the [MCP Server Documentation](docs/mcp-server.md#securing-the-http-endpoint-with-oauth-21-authgate) for details.
 
 📖 **For detailed configuration, examples, and troubleshooting, see the [MCP Server Documentation](docs/mcp-server.md).**
 

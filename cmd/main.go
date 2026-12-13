@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/agent"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/api"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/journal"
+	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/mcpauth"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/sessions"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/tools"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/ui"
@@ -50,6 +53,11 @@ var (
 	version = "dev"
 	commit  = "none"
 	date    = "unknown"
+)
+
+const (
+	defaultMCPHTTPPort      = 9080
+	defaultMCPListenAddress = "localhost:9080"
 )
 
 func BuildRootCommand(opt *Options) (*cobra.Command, error) {
@@ -98,8 +106,22 @@ type Options struct {
 	MaxIterations int  `json:"maxIterations,omitempty"`
 	// MCPServerMode is the mode of the MCP server. only works with --mcp-server.
 	MCPServerMode string `json:"mcpServerMode,omitempty"`
-	// Set the HTTP endpoint port for the MCP server when using HTTP transports like streamable-http.
+	// MCPListenAddress is the address to listen on for the MCP server when using HTTP transports like streamable-http.
+	MCPListenAddress string `json:"mcpListenAddress,omitempty"`
+	// HTTPPort sets the HTTP endpoint port for the MCP server (deprecated: use MCPListenAddress).
 	HTTPPort int `json:"httpPort,omitempty"`
+
+	// MCP server OAuth 2.1 bearer authentication (streamable-http mode only).
+	// MCPAuthIssuer is the Authorization Server base URL (= JWT `iss`).
+	// A non-empty value enables authentication; empty keeps the previous,
+	// unauthenticated behavior.
+	MCPAuthIssuer string `json:"mcpAuthIssuer,omitempty"`
+	// MCPAuthAudience is this MCP server's resource identifier (expected JWT
+	// `aud`). Required when MCPAuthIssuer is set.
+	MCPAuthAudience string `json:"mcpAuthAudience,omitempty"`
+	// MCPAuthJWKSURL optionally overrides the JWKS URL; empty uses issuer-only
+	// OIDC discovery.
+	MCPAuthJWKSURL string `json:"mcpAuthJwksUrl,omitempty"`
 	// KubeConfigPath is the path to the kubeconfig file.
 	// If not provided, the default kubeconfig path will be used.
 	KubeConfigPath string `json:"kubeConfigPath,omitempty"`
@@ -149,15 +171,14 @@ var defaultConfigPaths = []string{
 
 func (o *Options) InitDefaults() {
 	o.ProviderID = "gemini"
-	o.ModelID = "gemini-2.5-pro"
+	o.ModelID = "gemini-3.8-flash"
 	// by default, confirm before executing kubectl commands that modify resources in the cluster.
 	o.SkipPermissions = false
 	o.MCPServer = false
 	o.MCPClient = false
 	// by default, external tools are disabled (only works with --mcp-server)
 	o.ExternalTools = false
-	// We now default to our strongest model (gemini-2.5-pro-exp-03-25) which supports tool use natively.
-	// so we don't need shim.
+	// The default model supports tool use natively, so we don't need the shim.
 	o.EnableToolUseShim = false
 	o.Quiet = false
 	o.MCPServer = false
@@ -165,7 +186,11 @@ func (o *Options) InitDefaults() {
 	o.KubeConfigPath = ""
 	o.PromptTemplateFilePath = ""
 	o.ExtraPromptPaths = []string{}
-	o.TracePath = filepath.Join(os.TempDir(), "kubectl-ai-trace.txt")
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		o.TracePath = filepath.Join(homeDir, ".local", "kubectl-ai", "trace.txt")
+	} else {
+		o.TracePath = ""
+	}
 	o.RemoveWorkDir = false
 	o.ToolConfigPaths = defaultToolConfigPaths
 	// Default to terminal UI
@@ -176,8 +201,13 @@ func (o *Options) InitDefaults() {
 	o.SkipVerifySSL = false
 	// Default MCP server mode is stdio
 	o.MCPServerMode = "stdio"
-	// Default port for HTTP endpoint when using streamable-http mode
-	o.HTTPPort = 9080
+	// Default listen address and port for HTTP endpoint when using streamable-http mode
+	o.MCPListenAddress = defaultMCPListenAddress
+	o.HTTPPort = defaultMCPHTTPPort
+	// MCP server authentication is opt-in and disabled by default
+	o.MCPAuthIssuer = ""
+	o.MCPAuthAudience = ""
+	o.MCPAuthJWKSURL = ""
 
 	// Session management options
 	o.ResumeSession = ""
@@ -313,14 +343,18 @@ func (opt *Options) bindCLIFlags(f *pflag.FlagSet) error {
 	f.BoolVar(&opt.RemoveWorkDir, "remove-workdir", opt.RemoveWorkDir, "remove the temporary working directory after execution")
 
 	f.StringVar(&opt.ProviderID, "llm-provider", opt.ProviderID, "language model provider")
-	f.StringVar(&opt.ModelID, "model", opt.ModelID, "language model e.g. gemini-2.0-flash-thinking-exp-01-21, gemini-2.0-flash")
+	f.StringVar(&opt.ModelID, "model", opt.ModelID, "language model e.g. gemini-3.8-flash")
 	f.BoolVar(&opt.SkipPermissions, "skip-permissions", opt.SkipPermissions, "(dangerous) skip asking for confirmation before executing kubectl commands that modify resources")
 	f.BoolVar(&opt.MCPServer, "mcp-server", opt.MCPServer, "run in MCP server mode")
 	f.BoolVar(&opt.ExternalTools, "external-tools", opt.ExternalTools, "in MCP server mode, discover and expose external MCP tools")
 	f.StringArrayVar(&opt.ToolConfigPaths, "custom-tools-config", opt.ToolConfigPaths, "path to custom tools config file or directory")
 	f.BoolVar(&opt.MCPClient, "mcp-client", opt.MCPClient, "enable MCP client mode to connect to external MCP servers")
 	f.StringVar(&opt.MCPServerMode, "mcp-server-mode", opt.MCPServerMode, "mode of the MCP server. Supported values: stdio, streamable-http")
-	f.IntVar(&opt.HTTPPort, "http-port", opt.HTTPPort, "port for the HTTP endpoint in MCP server mode (used with --mcp-server when --mcp-server-mode is streamable-http)")
+	f.StringVar(&opt.MCPListenAddress, "mcp-listen-address", opt.MCPListenAddress, "address to listen on for the MCP server in streamable-http mode")
+	f.IntVar(&opt.HTTPPort, "http-port", opt.HTTPPort, "deprecated: use --mcp-listen-address instead. Port for the HTTP endpoint in MCP server mode (listens on localhost)")
+	f.StringVar(&opt.MCPAuthIssuer, "mcp-auth-issuer", opt.MCPAuthIssuer, "OAuth 2.1 authorization server base URL (JWT issuer). Non-empty enables Bearer authentication on the MCP server's streamable-http endpoint")
+	f.StringVar(&opt.MCPAuthAudience, "mcp-auth-audience", opt.MCPAuthAudience, "expected JWT audience (this MCP server's resource identifier). Required when --mcp-auth-issuer is set")
+	f.StringVar(&opt.MCPAuthJWKSURL, "mcp-auth-jwks-url", opt.MCPAuthJWKSURL, "optional override for the JWKS URL; empty uses OIDC discovery from the issuer")
 	f.BoolVar(&opt.EnableToolUseShim, "enable-tool-use-shim", opt.EnableToolUseShim, "enable tool use shim")
 	f.BoolVar(&opt.Quiet, "quiet", opt.Quiet, "run in non-interactive mode, requires a query to be provided as a positional argument")
 
@@ -396,20 +430,11 @@ func RunRootCommand(ctx context.Context, opt Options, args []string) error {
 
 	klog.Info("Application started", "pid", os.Getpid())
 
-	var recorder journal.Recorder
-	if opt.TracePath != "" {
-		var fileRecorder journal.Recorder
-		fileRecorder, err = journal.NewFileRecorder(opt.TracePath)
-		if err != nil {
-			return fmt.Errorf("creating trace recorder: %w", err)
-		}
-		defer fileRecorder.Close()
-		recorder = fileRecorder
-	} else {
-		// Ensure we always have a recorder, to avoid nil checks
-		recorder = &journal.LogRecorder{}
-		defer recorder.Close()
+	recorder, err := newTraceRecorder(opt.TracePath)
+	if err != nil {
+		return err
 	}
+	defer recorder.Close()
 
 	// Initialize session management
 	var session *api.Session
@@ -535,6 +560,23 @@ func RunRootCommand(ctx context.Context, opt Options, args []string) error {
 	}
 
 	return nil
+}
+
+func newTraceRecorder(tracePath string) (journal.Recorder, error) {
+	if tracePath == "" {
+		// Ensure we always have a recorder, to avoid nil checks
+		return &journal.LogRecorder{}, nil
+	}
+	if dir := filepath.Dir(tracePath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("creating trace directory %q: %w", dir, err)
+		}
+	}
+	fileRecorder, err := journal.NewFileRecorder(tracePath)
+	if err != nil {
+		return nil, fmt.Errorf("creating trace recorder: %w", err)
+	}
+	return fileRecorder, nil
 }
 
 func handleCustomTools(toolConfigPaths []string) error {
@@ -689,12 +731,51 @@ func resolveKubeConfigPath(opt *Options) error {
 	return nil
 }
 
+func resolveMCPListenAddress(opt Options) (string, error) {
+	if opt.MCPListenAddress == "" {
+		return "", fmt.Errorf("--mcp-listen-address must not be empty")
+	}
+	if opt.MCPListenAddress != defaultMCPListenAddress {
+		return opt.MCPListenAddress, nil
+	}
+	if opt.HTTPPort != defaultMCPHTTPPort {
+		if opt.HTTPPort < 1 || opt.HTTPPort > 65535 {
+			return "", fmt.Errorf("invalid --http-port %d: must be between 1 and 65535", opt.HTTPPort)
+		}
+		return net.JoinHostPort("localhost", strconv.Itoa(opt.HTTPPort)), nil
+	}
+	return opt.MCPListenAddress, nil
+}
+
 func startMCPServer(ctx context.Context, opt Options) error {
 	workDir := filepath.Join(os.TempDir(), "kubectl-ai-mcp")
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return fmt.Errorf("error creating work directory: %w", err)
 	}
-	mcpServer, err := newKubectlMCPServer(ctx, opt.KubeConfigPath, tools.Default(), workDir, opt.ExternalTools, opt.MCPServerMode, opt.HTTPPort)
+
+	var listenAddress string
+	if opt.MCPServerMode == "streamable-http" {
+		var err error
+		listenAddress, err = resolveMCPListenAddress(opt)
+		if err != nil {
+			return err
+		}
+	}
+
+	authConfig := mcpauth.Config{
+		Issuer:   opt.MCPAuthIssuer,
+		Audience: opt.MCPAuthAudience,
+		JWKSURL:  opt.MCPAuthJWKSURL,
+	}
+	if authConfig.Enabled() && opt.MCPServerMode != "streamable-http" {
+		// Authentication only applies to the streamable-http transport, which is
+		// the only mode that exposes a network endpoint. The remaining config
+		// invariants (audience required, valid URLs) are enforced by
+		// mcpauth.NewVerifier so there is a single source of truth.
+		klog.Warningf("--mcp-auth-issuer is set but --mcp-server-mode is %q; authentication only applies to streamable-http and will be ignored", opt.MCPServerMode)
+	}
+
+	mcpServer, err := newKubectlMCPServer(ctx, opt.KubeConfigPath, tools.Default(), workDir, opt.ExternalTools, opt.MCPServerMode, listenAddress, authConfig)
 	if err != nil {
 		return fmt.Errorf("creating mcp server: %w", err)
 	}
