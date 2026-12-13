@@ -228,3 +228,70 @@ func TestJournalingRoundTripperRedactsAuthAndPreservesRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalingRoundTripperRedactsSensitiveHeaders(t *testing.T) {
+	recorder := &memoryRecorder{}
+	rt := &journalingRoundTripper{next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if got := req.Header.Get("Authorization"); got != "Bearer request-token" {
+			t.Fatalf("request header was modified: %q", got)
+		}
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Set-Cookie":     []string{"session=response-secret"},
+				"X-Trace-Id":     []string{"trace-1"},
+				"x-access-token": []string{"response-token"},
+			},
+			Body: io.NopCloser(strings.NewReader("ok")),
+		}, nil
+	})}
+
+	req, err := http.NewRequestWithContext(
+		journal.ContextWithRecorder(context.Background(), recorder),
+		http.MethodPost,
+		"https://example.com",
+		strings.NewReader("request body"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer request-token")
+	req.Header.Set("X-Api-Key", "request-key")
+	req.Header["x-access-token"] = []string{"request-access-token"}
+	req.Header.Set("X-Trace-ID", "trace-1")
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if len(recorder.events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(recorder.events))
+	}
+	request, _ := recorder.events[0].GetString("request")
+	if strings.Contains(request, "request-token") || strings.Contains(request, "request-key") || strings.Contains(request, "request-access-token") {
+		t.Fatalf("request trace leaked sensitive header: %s", request)
+	}
+	if !strings.Contains(request, "Authorization: [REDACTED]") ||
+		!strings.Contains(request, "X-Api-Key: [REDACTED]") ||
+		!strings.Contains(request, "X-Trace-Id: trace-1") {
+		t.Fatalf("request trace did not redact headers as expected: %s", request)
+	}
+
+	payload := recorder.events[1].Payload.(map[string]any)
+	headers := payload["headers"].(http.Header)
+	if got := headers.Get("Set-Cookie"); got != "[REDACTED]" {
+		t.Fatalf("Set-Cookie was not redacted: %q", got)
+	}
+	if got := headers["x-access-token"]; len(got) != 1 || got[0] != "[REDACTED]" {
+		t.Fatalf("non-canonical token header was not redacted: %q", got)
+	}
+	if got := resp.Header["x-access-token"]; len(got) != 1 || got[0] != "response-token" {
+		t.Fatalf("response header was modified: %q", got)
+	}
+	if got := headers.Get("X-Trace-Id"); got != "trace-1" {
+		t.Fatalf("non-sensitive response header was changed: %q", got)
+	}
+}

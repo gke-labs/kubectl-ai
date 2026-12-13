@@ -39,7 +39,7 @@ var sensitiveHeaders = map[string]bool{
 
 func redactRequest(req *http.Request) {
 	for k := range req.Header {
-		if sensitiveHeaders[strings.ToLower(k)] {
+		if isSensitiveHeader(k) {
 			req.Header[k] = []string{redactedValue}
 		}
 	}
@@ -155,7 +155,7 @@ func (jrt *journalingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	// Default payload is the raw body, for non-streaming responses.
 	logPayload := map[string]any{
 		"status":  resp.Status,
-		"headers": resp.Header,
+		"headers": redactHeaders(resp.Header),
 		"body":    string(bodyBytes),
 	}
 
@@ -183,4 +183,23 @@ func withJournaling(client *http.Client) *http.Client {
 	}
 
 	return client
+}
+
+func redactHeaders(headers http.Header) http.Header {
+	redacted := headers.Clone()
+	for name := range redacted {
+		if isSensitiveHeader(name) {
+			redacted[name] = []string{redactedValue}
+		}
+	}
+	return redacted
+}
+
+func isSensitiveHeader(name string) bool {
+	name = strings.ToLower(name)
+	return sensitiveHeaders[name] ||
+		name == "set-cookie" ||
+		strings.Contains(name, "api-key") ||
+		strings.Contains(name, "token") ||
+		strings.Contains(name, "secret")
 }
