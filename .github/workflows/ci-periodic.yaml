@@ -28,7 +28,7 @@ on:
         default: "Manual run via UI"
 jobs:
   run-eval:
-    if: github.repository == 'GoogleCloudPlatform/kubectl-ai'
+    if: github.repository == 'gke-labs/kubectl-ai'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     # Add "id-token" with the intended permissions.
