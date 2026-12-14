@@ -6,7 +6,7 @@ First, clone the `kubectl-ai` repository and build the Docker image from the
 source code.
 
 ```bash
-git clone https://github.com/GoogleCloudPlatform/kubectl-ai.git
+git clone https://github.com/gke-labs/kubectl-ai.git
 cd kubectl-ai
 docker build -t kubectl-ai:latest -f images/kubectl-ai/Dockerfile .
 ```
