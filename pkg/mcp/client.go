@@ -16,6 +16,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 
@@ -431,6 +432,19 @@ func processToolResponse(result any) (string, error) {
 		content := contentField.Index(0).Interface()
 		if textContent, ok := mcp.AsTextContent(content); ok {
 			return textContent.Text, nil
+		}
+	}
+
+	// A successful call may carry its result only in StructuredContent, with no
+	// content blocks. Return its JSON encoding so the result is not lost.
+	if contentField.IsValid() && contentField.Len() == 0 {
+		structuredField := rv.FieldByName("StructuredContent")
+		if structuredField.IsValid() && structuredField.Kind() == reflect.Interface && !structuredField.IsNil() {
+			data, err := json.Marshal(structuredField.Interface())
+			if err == nil {
+				return string(data), nil
+			}
+			klog.Warningf("Failed to encode structured content of tool response: %v", err)
 		}
 	}
 
