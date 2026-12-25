@@ -17,7 +17,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/kubectl-ai/gollm"
 	"github.com/GoogleCloudPlatform/kubectl-ai/pkg/mcp"
@@ -192,13 +195,15 @@ func (s *kubectlMCPServer) Serve(ctx context.Context) error {
 			}
 			mux := http.NewServeMux()
 			mux.Handle(mcpauth.PRMPath, s.authConfig.PRMHandler())
-			mux.Handle("/mcp", verifier.Middleware(mcpHandler))
+			mux.Handle("/mcp", rejectNonLocalHosts(s.listenAddress, verifier.Middleware(mcpHandler)))
 			klog.Infof("Listening for streamable HTTP connections on %s (authentication enabled)", s.listenAddress)
 			return http.ListenAndServe(s.listenAddress, mux)
 		}
 
 		klog.Infof("Listening for streamable HTTP connections on %s", s.listenAddress)
-		return mcpHandler.Start(s.listenAddress)
+		mux := http.NewServeMux()
+		mux.Handle("/mcp", rejectNonLocalHosts(s.listenAddress, mcpHandler))
+		return http.ListenAndServe(s.listenAddress, mux)
 	default:
 		return server.ServeStdio(s.server)
 	}
@@ -395,4 +400,48 @@ func (s *kubectlMCPServer) handleExternalMCPToolCall(ctx context.Context, reques
 			},
 		},
 	}, nil
+}
+
+// rejectNonLocalHosts protects a server listening on a loopback address from
+// DNS rebinding. A page on another site can make its own host name resolve to
+// 127.0.0.1 and then call the server from the user's browser; such requests
+// carry that name in the Host header, and in the Origin header if one is sent.
+// For a loopback listener, only loopback names are accepted in either header.
+// Other listen addresses are left alone: the docs require authentication there.
+func rejectNonLocalHosts(listenAddress string, next http.Handler) http.Handler {
+	if !isLoopbackHost(hostOnly(listenAddress)) {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(hostOnly(r.Host)) {
+			http.Error(w, "Forbidden: Host header is not a loopback address", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !isLoopbackHost(u.Hostname()) {
+				http.Error(w, "Forbidden: Origin is not a loopback address", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hostOnly returns the host part of a "host:port" string, or the string
+// itself (without IPv6 brackets) if it has no port.
+func hostOnly(hostport string) string {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return strings.Trim(hostport, "[]")
+	}
+	return host
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
