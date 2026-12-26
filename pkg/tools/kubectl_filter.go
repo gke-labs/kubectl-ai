@@ -15,6 +15,7 @@
 package tools
 
 import (
+	"path"
 	"strings"
 
 	"k8s.io/klog/v2"
@@ -83,6 +84,30 @@ var (
 			"resume":  true,
 			"undo":    true,
 		},
+	}
+
+	// disallowedReadOnlyFlags are kubectl global flags that can execute local
+	// helpers (e.g., kubeconfig exec credential plugins), override target API
+	// endpoints/credentials, or alter local cache paths. When present before "--",
+	// the command must not be auto-approved as read-only.
+	disallowedReadOnlyFlags = map[string]bool{
+		"--kubeconfig":            true,
+		"--server":                true,
+		"-s":                      true,
+		"--token":                 true,
+		"--client-certificate":    true,
+		"--client-key":            true,
+		"--certificate-authority": true,
+		"--tls-server-name":       true,
+		"--plugin-config":         true,
+		"--cache-dir":             true,
+	}
+
+	// disallowedKustomizeFlags can enable external plugins or Helm execution.
+	disallowedKustomizeFlags = map[string]bool{
+		"--enable-alpha-plugins": true,
+		"--enable-helm":          true,
+		"--enable-exec":          true,
 	}
 )
 
@@ -161,9 +186,31 @@ func analyzeCall(call *syntax.CallExpr) string {
 		return "unknown"
 	}
 
-	// Extract command and arguments
-	var args []string
-	for _, arg := range call.Args {
+	// Reject inline environment assignments (e.g. KUBECONFIG=..., KUBECTL_EXTERNAL_DIFF=...,
+	// PATH=..., LD_PRELOAD=...) because they can execute arbitrary helpers or redirect credentials.
+	if len(call.Assigns) > 0 {
+		klog.Warningf("analyzeCall: rejecting inline env assignments before command")
+		return "unknown"
+	}
+
+	// Extract command name strictly from static literal/quoted parts; reject dynamic
+	// shell expansions (e.g. ${KUBECTL:-kubectl}) that can resolve differently at runtime.
+	firstArg, ok := staticWordValue(call.Args[0])
+	if !ok || firstArg == "" {
+		klog.Warning("analyzeCall: command name contains dynamic expansion or is empty")
+		return "unknown"
+	}
+
+	// Match exact kubectl binary basename (OS-agnostic) rather than substring matching.
+	if !isKubectlBinary(firstArg) {
+		klog.V(2).Infof("analyzeCall: first arg is not kubectl binary: %q", firstArg)
+		return "unknown"
+	}
+
+	// Extract remaining arguments.
+	args := make([]string, 0, len(call.Args))
+	args = append(args, firstArg)
+	for _, arg := range call.Args[1:] {
 		lit := arg.Lit()
 		if lit == "" {
 			var sb strings.Builder
@@ -173,26 +220,6 @@ func analyzeCall(call *syntax.CallExpr) string {
 		if lit != "" {
 			args = append(args, lit)
 		}
-	}
-
-	if len(args) == 0 {
-		klog.Warning("analyzeCall: no arguments extracted from call")
-		return "unknown"
-	}
-
-	// Check if first argument is kubectl
-	firstArg := args[0]
-
-	// Reject quoted arguments (e.g., '"/path/kubectl"')
-	if (strings.HasPrefix(firstArg, "'") && strings.HasSuffix(firstArg, "'")) || (strings.HasPrefix(firstArg, "\"") && strings.HasSuffix(firstArg, "\"")) {
-		klog.V(2).Infof("analyzeCall: first arg is quoted: %q", firstArg)
-		return "unknown"
-	}
-
-	// Check if this is kubectl
-	if !strings.Contains(firstArg, "kubectl") {
-		klog.V(2).Infof("analyzeCall: first arg does not contain kubectl: %q", firstArg)
-		return "unknown"
 	}
 
 	klog.V(2).Infof("analyzeCall: found kubectl: %q", firstArg)
@@ -222,6 +249,13 @@ func analyzeCall(call *syntax.CallExpr) string {
 		return "yes"
 	}
 
+	// Do not auto-approve commands that override credentials, API endpoint, cache path,
+	// or enable kustomize plugins/helm.
+	if hasDisallowedReadOnlyFlag(args[1:], verb) {
+		klog.Warningf("analyzeCall: disallowed flag for read-only auto-approval in args: %v", args)
+		return "unknown"
+	}
+
 	// Check read-only operations or dry-run write operations
 	if (readOnlyOps[verb] || readOnlySubOps[verb][subVerb]) || ((writeOps[verb] || writeSubOps[verb][subVerb]) && hasDryRun) {
 		klog.V(1).Infof("analyzeCall: read op for verb=%q subVerb=%q (dry-run=%v)", verb, subVerb, hasDryRun)
@@ -230,6 +264,61 @@ func analyzeCall(call *syntax.CallExpr) string {
 
 	klog.V(1).Infof("analyzeCall: unknown op for verb=%q subVerb=%q", verb, subVerb)
 	return "unknown"
+}
+
+// staticWordValue returns the unquoted string value of w if and only if every
+// part is a static literal (plain or single/double-quoted text without expansions).
+func staticWordValue(w *syntax.Word) (string, bool) {
+	if w == nil || len(w.Parts) == 0 {
+		return "", false
+	}
+	var sb strings.Builder
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				lit, ok := dp.(*syntax.Lit)
+				if !ok {
+					return "", false
+				}
+				sb.WriteString(lit.Value)
+			}
+		default:
+			return "", false
+		}
+	}
+	return sb.String(), true
+}
+
+func isKubectlBinary(cmd string) bool {
+	base := path.Base(strings.ReplaceAll(cmd, "\\", "/"))
+	return base == "kubectl" || base == "kubectl.exe"
+}
+
+func hasDisallowedReadOnlyFlag(args []string, verb string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		flagName := arg
+		if k, _, ok := strings.Cut(arg, "="); ok {
+			flagName = k
+		}
+		if disallowedReadOnlyFlags[flagName] {
+			return true
+		}
+		if verb == "kustomize" && disallowedKustomizeFlags[flagName] {
+			return true
+		}
+	}
+	return false
 }
 
 func isDryRunValue(val string) bool {
