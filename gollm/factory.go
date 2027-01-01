@@ -333,9 +333,16 @@ func (rc *retryChat[C]) Send(ctx context.Context, contents ...any) (ChatResponse
 	return Retry[ChatResponse](ctx, rc.config, rc.underlying.IsRetryableError, operation)
 }
 
-// Embed implements the Client interface for the retryClient decorator.
+// SendStreaming retries opening the stream with the same retry policy as Send.
+// Only errors returned by SendStreaming itself (for example a 429 returned
+// while opening the provider stream) are retried; errors surfaced while
+// iterating the returned stream are left to the caller.
 func (rc *retryChat[C]) SendStreaming(ctx context.Context, contents ...any) (ChatResponseIterator, error) {
-	return rc.underlying.SendStreaming(ctx, contents...)
+	operation := func(ctx context.Context) (ChatResponseIterator, error) {
+		return rc.underlying.SendStreaming(ctx, contents...)
+	}
+
+	return Retry[ChatResponseIterator](ctx, rc.config, rc.underlying.IsRetryableError, operation)
 }
 
 func (rc *retryChat[C]) SetFunctionDefinitions(functionDefinitions []*FunctionDefinition) error {

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -44,9 +45,47 @@ func newBedrockClientFactory(ctx context.Context, opts ClientOptions) (Client, e
 	return NewBedrockClient(ctx, opts)
 }
 
+// bedrockRuntimeClient is the subset of the Bedrock runtime API used by
+// bedrockChat. *bedrockRuntimeClientAdapter adapts *bedrockruntime.Client to
+// it so tests can substitute a fake implementation.
+type bedrockRuntimeClient interface {
+	Converse(ctx context.Context, params *bedrockruntime.ConverseInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error)
+	ConverseStream(ctx context.Context, params *bedrockruntime.ConverseStreamInput, optFns ...func(*bedrockruntime.Options)) (bedrockEventStream, error)
+}
+
+// bedrockEventStream is the subset of the ConverseStream event stream consumed
+// by bedrockChat. *bedrockruntime.ConverseStreamEventStream implements it.
+type bedrockEventStream interface {
+	Events() <-chan types.ConverseStreamOutput
+	Close() error
+	Err() error
+}
+
+// bedrockRuntimeClientAdapter adapts *bedrockruntime.Client to
+// bedrockRuntimeClient, unwrapping the ConverseStream event stream.
+type bedrockRuntimeClientAdapter struct {
+	client *bedrockruntime.Client
+}
+
+func (a *bedrockRuntimeClientAdapter) Converse(ctx context.Context, params *bedrockruntime.ConverseInput, optFns ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
+	return a.client.Converse(ctx, params, optFns...)
+}
+
+func (a *bedrockRuntimeClientAdapter) ConverseStream(ctx context.Context, params *bedrockruntime.ConverseStreamInput, optFns ...func(*bedrockruntime.Options)) (bedrockEventStream, error) {
+	output, err := a.client.ConverseStream(ctx, params, optFns...)
+	if err != nil {
+		return nil, err
+	}
+	stream := output.GetStream()
+	if stream == nil {
+		return nil, nil
+	}
+	return stream, nil
+}
+
 // BedrockClient implements the gollm.Client interface for AWS Bedrock models
 type BedrockClient struct {
-	client *bedrockruntime.Client
+	client bedrockRuntimeClient
 }
 
 // Ensure BedrockClient implements the Client interface
@@ -69,7 +108,7 @@ func NewBedrockClient(ctx context.Context, opts ClientOptions) (*BedrockClient, 
 	}
 
 	return &BedrockClient{
-		client: bedrockruntime.NewFromConfig(cfg),
+		client: &bedrockRuntimeClientAdapter{client: bedrockruntime.NewFromConfig(cfg)},
 	}, nil
 }
 
@@ -194,15 +233,19 @@ func (c *bedrockChat) Send(ctx context.Context, contents ...any) (ChatResponse, 
 		return nil, errors.New("no content provided")
 	}
 
-	// Process and append contents to conversation history
-	if err := c.addContentsToHistory(contents); err != nil {
+	// Build the request history without mutating c.messages yet: Send is
+	// retried on retryable errors, and a failed attempt must not duplicate
+	// the user message in conversation history.
+	contentBlocks, err := c.contentsToContentBlocks(contents)
+	if err != nil {
 		return nil, err
 	}
+	pendingMessages := appendUserMessage(c.messages, contentBlocks)
 
 	// Prepare the request
 	input := &bedrockruntime.ConverseInput{
 		ModelId:  aws.String(c.model),
-		Messages: c.messages,
+		Messages: pendingMessages,
 		InferenceConfig: &types.InferenceConfiguration{
 			MaxTokens: aws.Int32(4096),
 		},
@@ -226,6 +269,9 @@ func (c *bedrockChat) Send(ctx context.Context, contents ...any) (ChatResponse, 
 		return nil, fmt.Errorf("bedrock converse error: %w", err)
 	}
 
+	// The call succeeded; commit the user message to conversation history.
+	c.messages = pendingMessages
+
 	// Extract response content and update conversation history
 	response := &bedrockResponse{
 		output: output,
@@ -248,15 +294,19 @@ func (c *bedrockChat) SendStreaming(ctx context.Context, contents ...any) (ChatR
 		return nil, errors.New("no content provided")
 	}
 
-	// Process and append contents to conversation history
-	if err := c.addContentsToHistory(contents); err != nil {
+	// Build the request history without mutating c.messages yet:
+	// SendStreaming is retried on retryable errors, and a failed attempt must
+	// not duplicate the user message in conversation history.
+	contentBlocks, err := c.contentsToContentBlocks(contents)
+	if err != nil {
 		return nil, err
 	}
+	pendingMessages := appendUserMessage(c.messages, contentBlocks)
 
 	// Prepare the streaming request
 	input := &bedrockruntime.ConverseStreamInput{
 		ModelId:  aws.String(c.model),
-		Messages: c.messages,
+		Messages: pendingMessages,
 		InferenceConfig: &types.InferenceConfiguration{
 			MaxTokens: aws.Int32(4096),
 		},
@@ -275,18 +325,21 @@ func (c *bedrockChat) SendStreaming(ctx context.Context, contents ...any) (ChatR
 	}
 
 	// Start the streaming request
-	output, err := c.client.client.ConverseStream(ctx, input)
+	stream, err := c.client.client.ConverseStream(ctx, input)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock stream error: %w", err)
 	}
 
+	// The request was accepted; commit the user message to conversation history.
+	prevLen := len(c.messages)
+	c.messages = pendingMessages
+
 	// Return streaming iterator
 	return func(yield func(ChatResponse, error) bool) {
-		defer func() {
-			if stream := output.GetStream(); stream != nil {
-				stream.Close()
-			}
-		}()
+		if stream == nil {
+			return
+		}
+		defer stream.Close()
 
 		var assistantMessage types.Message
 		assistantMessage.Role = types.ConversationRoleAssistant
@@ -302,7 +355,6 @@ func (c *bedrockChat) SendStreaming(ctx context.Context, contents ...any) (ChatR
 		var completedTools []types.ToolUseBlock
 
 		// Process streaming events
-		stream := output.GetStream()
 		for event := range stream.Events() {
 			switch v := event.(type) {
 			case *types.ConverseStreamOutputMemberContentBlockDelta:
@@ -397,6 +449,17 @@ func (c *bedrockChat) SendStreaming(ctx context.Context, contents ...any) (ChatR
 			}
 		}
 
+		// A failed stream must not commit an assistant response (including
+		// completed tool-use blocks): the history would then reference tool
+		// calls that were never dispatched or answered. Roll the pending user
+		// message back as well so the failed turn is not persisted and a retry
+		// starts from the same history.
+		if err := stream.Err(); err != nil {
+			c.messages = c.messages[:prevLen]
+			yield(nil, fmt.Errorf("stream error: %w", err))
+			return
+		}
+
 		// Update conversation history with the full response
 		if fullContent.Len() > 0 {
 			assistantMessage.Content = append(assistantMessage.Content,
@@ -413,17 +476,12 @@ func (c *bedrockChat) SendStreaming(ctx context.Context, contents ...any) (ChatR
 		if len(assistantMessage.Content) > 0 {
 			c.messages = append(c.messages, assistantMessage)
 		}
-
-		// Check for stream errors
-		if err := stream.Err(); err != nil {
-			yield(nil, fmt.Errorf("stream error: %w", err))
-		}
 	}, nil
 }
 
-// addContentsToHistory processes and appends user messages to chat history
-// following AWS Bedrock Converse API patterns
-func (c *bedrockChat) addContentsToHistory(contents []any) error {
+// contentsToContentBlocks converts the contents passed to Send/SendStreaming
+// into the content blocks of a single Bedrock user message.
+func (c *bedrockChat) contentsToContentBlocks(contents []any) ([]types.ContentBlock, error) {
 	var contentBlocks []types.ContentBlock
 
 	for _, content := range contents {
@@ -462,19 +520,26 @@ func (c *bedrockChat) addContentsToHistory(contents []any) error {
 			}
 			contentBlocks = append(contentBlocks, &types.ContentBlockMemberToolResult{Value: toolResult})
 		default:
-			return fmt.Errorf("unhandled content type: %T", content)
+			return nil, fmt.Errorf("unhandled content type: %T", content)
 		}
 	}
 
-	if len(contentBlocks) > 0 {
-		// Add user message with all content blocks to conversation history
-		c.messages = append(c.messages, types.Message{
-			Role:    types.ConversationRoleUser,
-			Content: contentBlocks,
-		})
-	}
+	return contentBlocks, nil
+}
 
-	return nil
+// appendUserMessage returns a copy of history with contentBlocks appended as a
+// user message. It never modifies history: callers commit the returned slice
+// only after the request succeeds.
+func appendUserMessage(history []types.Message, contentBlocks []types.ContentBlock) []types.Message {
+	if len(contentBlocks) == 0 {
+		return history
+	}
+	pending := make([]types.Message, len(history), len(history)+1)
+	copy(pending, history)
+	return append(pending, types.Message{
+		Role:    types.ConversationRoleUser,
+		Content: contentBlocks,
+	})
 }
 
 // SetFunctionDefinitions configures the available functions for tool use
@@ -522,9 +587,46 @@ func (c *bedrockChat) SetFunctionDefinitions(functions []*FunctionDefinition) er
 	return nil
 }
 
-// IsRetryableError determines if an error is retryable
+// IsRetryableError determines if an error is retryable.
+//
+// Errors returned by the AWS SDK for Bedrock are smithy errors wrapped around
+// an HTTP response, not gollm.APIError values, so DefaultIsRetryableError
+// alone cannot recognize throttling (429) or server-side failures. Inspect the
+// wrapped HTTP status code and API error code as well.
 func (c *bedrockChat) IsRetryableError(err error) bool {
-	return DefaultIsRetryableError(err)
+	if err == nil {
+		return false
+	}
+	if DefaultIsRetryableError(err) {
+		return true
+	}
+
+	// *smithyhttp.ResponseError (and AWS's *awshttp.ResponseError, which embeds
+	// it) expose the HTTP status code of the failed request.
+	var statusErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &statusErr) {
+		switch statusErr.HTTPStatusCode() {
+		case http.StatusConflict, http.StatusTooManyRequests,
+			http.StatusInternalServerError, http.StatusBadGateway,
+			http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+
+	// Modeled Bedrock exceptions (e.g. *types.ThrottlingException) implement
+	// ErrorCode(). Some transient failures (e.g. ModelTimeoutException) carry
+	// codes that are not reflected in the HTTP status code.
+	var apiErr interface{ ErrorCode() string }
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "ThrottlingException", "TooManyRequestsException",
+			"ModelTimeoutException", "ModelNotReadyException",
+			"InternalServerException", "ServiceUnavailableException":
+			return true
+		}
+	}
+
+	return false
 }
 
 // bedrockResponse implements ChatResponse for regular (non-streaming) responses
